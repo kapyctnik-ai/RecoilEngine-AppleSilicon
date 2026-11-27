@@ -512,3 +512,10 @@ into a signed, notarized `.app`. The build/packaging tooling (driver build,
 `make app`, launcher, license audit) lives in the companion packaging project;
 see the main [README](README.md) "Building the macOS app" for the one-command
 flow and prerequisites.
+
+## Current performance publication
+
+For the 2026.09.03 MetalFX and Neon patches, start with
+[`docs/MACOS_PERFORMANCE_HANDOFF.md`](docs/MACOS_PERFORMANCE_HANDOFF.md).
+It maps changes to files, describes controls and incomplete validation, and
+explains the separate Mesa patch. Do not equate source publication with a release.

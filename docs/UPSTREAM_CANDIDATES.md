@@ -79,3 +79,13 @@ Detach leftovers in the container's destructor; guard the join.
 ### 10. Recoil engine PR: configurable WindowTitle ({version} placeholder)
 `816e1cbf3d`. Lets a game distribution brand the window without forking the
 engine; default title unchanged.
+
+## Experimental November 2026 performance follow-up
+
+The 2026.09.03 source publication adds present-ring probing, persistent uploads,
+shared-generation fences, immediate stall diagnostics and Mesa buffer-view cache
+patch 0014. See [MACOS_PERFORMANCE_HANDOFF.md](MACOS_PERFORMANCE_HANDOFF.md)
+for file mapping, controls, AI provenance and evidence limitations. These are
+review candidates, not accepted upstream fixes. Shared GL changes need non-Apple
+coverage; the Mesa patch belongs in Mesa, not an engine-only PR. Long-match stalls
+remain an open validation item. Follow AI_POLICY.md before proposing PRs.

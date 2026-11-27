@@ -231,3 +231,10 @@ Every painful or non-obvious finding becomes a numbered entry. Never renumber.
   driver-queue QoS flat; renderpass fragmentation self-resolved (r1 wins
   collapsed submits 10.3→0.5/frame — re-derive per-frame rates from CURRENT
   timestamps before sizing a lead from old counters).
+
+- **November 2026: timely stall diagnostics.** Repeat-coalescing and buffered
+  file output can hide subsequent slow-frame events from an external sampler.
+  Draw-gap records now bypass coalescing and flush immediately. The regression
+  test reads the file through a second handle before logger shutdown. CSV frame
+  telemetry remains buffered; a logged stall is observable only after the main
+  thread resumes. See docs/MACOS_PERFORMANCE_HANDOFF.md.
