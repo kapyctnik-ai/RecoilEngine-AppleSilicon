@@ -125,7 +125,7 @@ if [ "${AI_TYPES:-NATIVE}" != "NONE" ]; then
   # excluded (AI_EXCLUDE_REGEX above).
   NINJA_TARGETS+=("AI/Interfaces/C/all" "AI/Skirmish/BARb/all" "AI/Skirmish/NullAI/all")
 fi
-ninja -C "$BUILD" -j"$(sysctl -n hw.ncpu)" "${NINJA_TARGETS[@]}"
+ninja -C "$BUILD" -j"${BUILD_JOBS:-$(sysctl -n hw.ncpu)}" "${NINJA_TARGETS[@]}"
 
 if [ "${AI_TYPES:-NATIVE}" != "NONE" ]; then
   # Assemble the runtime AI tree the engine scans (AI/<kind>/<name>/<version>/
@@ -190,7 +190,15 @@ if true; then
     "$BUILD/rts/lib/streflop/libstreflop.a" -o "$BUILD/dfp-verify"
   # bounded: a libm infinite loop (see the w_exp landmine above) must FAIL
   # the gate, not hang the build
-  timeout 120 "$BUILD/dfp-verify" > "$BUILD/dfp-verify.txt" \
+  if command -v timeout >/dev/null 2>&1; then
+    PARITY_TIMEOUT=(timeout 120)
+  elif command -v gtimeout >/dev/null 2>&1; then
+    PARITY_TIMEOUT=(gtimeout 120)
+  else
+    # macOS does not ship GNU timeout. Keep the gate bounded on fresh clones.
+    PARITY_TIMEOUT=(python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], timeout=120, check=True)')
+  fi
+  "${PARITY_TIMEOUT[@]}" "$BUILD/dfp-verify" > "$BUILD/dfp-verify.txt" \
     || { echo "FATAL: dfp-verify crashed or hung (libm landmine?)"; exit 1; }
   if ! diff -q "$BUILD/dfp-verify.txt" "$REF" >/dev/null; then
     echo "FATAL: streflop archive does not match $LANE lane libm hashes ($REF):"
