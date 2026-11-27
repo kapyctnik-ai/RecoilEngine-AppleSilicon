@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity <dev@beyondallreason.info>
+Date: Sun, 22 Nov 2026 22:02:00 +0200
+Subject: [PATCH 14/14] zink: fix bufferview surface_cache key comparison and padding
+
+get_buffer_view() looks up &res->obj->surface_cache using &key
+(struct zink_bufferview_key *) while storing struct zink_buffer_view *
+as he->key, where pres precedes key at offset 0. equals_bufferview_key()
+compared memcmp(a, b, sizeof(struct zink_bufferview_key)), comparing the
+lookup key against the first 12 bytes of struct zink_buffer_view (the
+pres pointer + part of key) instead of &bv->key. Every lookup missed,
+leaking duplicate VkBufferView objects and triggering quadratic
+_mesa_set rehashes as the single-hash chain grew across tens of
+thousands of frames.
+
+Also drop the :12 bitfield on zink_bufferview_key.format (keeping the
+12-byte struct size while eliminating 20 bits of uninitialized padding),
+zero-initialize key in get_buffer_view(), and place key first in struct
+zink_buffer_view to match struct zink_surface.
+---
+ src/gallium/drivers/zink/zink_context.c  | 9 ++++-----
+ src/gallium/drivers/zink/zink_resource.c | 3 ++-
+ src/gallium/drivers/zink/zink_types.h    | 4 ++--
+ 3 files changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index 5cd0614..044199d 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -997,11 +997,10 @@ get_buffer_view(struct zink_context *ctx, struct zink_resource *res, enum pipe_f
+ {
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+    struct zink_buffer_view *buffer_view = NULL;
+-   struct zink_bufferview_key key = {
+-      format,
+-      offset,
+-      size
+-   };
++   struct zink_bufferview_key key = {0};
++   key.format = format;
++   key.offset = offset;
++   key.size = size;
+    VkBufferViewCreateInfo bvci = create_bvci(ctx, res, format, offset, size);
+ 
+    uint32_t hash = hash_bufferview_key(&key);
+diff --git a/src/gallium/drivers/zink/zink_resource.c b/src/gallium/drivers/zink/zink_resource.c
+index 15ac1ad..4c0c409 100644
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -183,7 +183,8 @@ zink_resource_image_hic_transition(struct zink_screen *screen, struct zink_resou
+ static bool
+ equals_bufferview_key(const void *a, const void *b)
+ {
+-   return memcmp(a, b, sizeof(struct zink_bufferview_key)) == 0;
++   const struct zink_buffer_view *bv = b;
++   return memcmp(a, &bv->key, sizeof(struct zink_bufferview_key)) == 0;
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 9e6d43d..0e51b66 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1607,14 +1607,14 @@ struct zink_sampler_state {
+ };
+ 
+ struct zink_bufferview_key {
+-   enum pipe_format format:12;
++   enum pipe_format format;
+    unsigned offset;
+    unsigned size;
+ };
+ 
+ struct zink_buffer_view {
+-   struct pipe_resource *pres;
+    struct zink_bufferview_key key;
++   struct pipe_resource *pres;
+    VkBufferView buffer_view;
+ };
+ 
+-- 
+2.39.5
