@@ -9,6 +9,7 @@
 #include "System/Log/Level.h"
 
 #include <cassert>
+#include <cstring>
 #include <string>
 #include <nowide/cstdio.hpp>
 
@@ -143,7 +144,10 @@ namespace log_file {
 			if (p.second.GetOutStream() == nullptr)
 				continue;
 
-			writeToFile(p.second.GetOutStream(), record, p.second.FlushOnWrite(level));
+			// Wake the external sampler immediately after a slow frame, even
+			// when normal warning messages remain buffered for performance.
+			const bool stallRecord = std::strstr(record, "[stall] draw gap ") != nullptr;
+			writeToFile(p.second.GetOutStream(), record, stallRecord || p.second.FlushOnWrite(level));
 		}
 	}
 

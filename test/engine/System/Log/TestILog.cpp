@@ -8,6 +8,7 @@
 #include <catch_amalgamated.hpp>
 
 #include <cstdarg>
+#include <fstream>
 #include <sstream>
 
 
@@ -232,6 +233,20 @@ TEST_CASE("IsEnabled")
 	TLOG_SL(   "other-one-time-section", L_DEBUG, "Testing LOG_IS_ENABLED_S");
 }
 
+
+TEST_CASE("StallDiagnosticsAreImmediatelyReadable")
+{
+	LogStream ls;
+	LOG_L(L_WARNING, "[stall] draw gap 176ms (drawFrame=100, stalls=1)");
+	LOG_L(L_WARNING, "[stall] draw gap 2303ms (drawFrame=101, stalls=2)");
+
+	// Read through another handle without explicitly flushing the logger.
+	// Both timestamps must be available to a running external sampler.
+	std::ifstream input(ls.logFile);
+	const std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+	CHECK(contents.find("draw gap 176ms") != std::string::npos);
+	CHECK(contents.find("draw gap 2303ms") != std::string::npos);
+}
 
 // Regression for the duplicate-entry leak in log_filter_section_setMinLevel.
 // Setting a section to a non-default level used to *append* a new row every call

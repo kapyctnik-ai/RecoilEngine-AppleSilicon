@@ -217,6 +217,13 @@ void log_backend_record(int level, const char* section, const char* fmt, va_list
 	if (const auto limit = log_filter_getRepeatLimit(); limit && cur_record.cnt >= limit)
 		return;
 
+	// Each slow-frame timestamp is needed by the external stall sampler.
+	// Coalescing different durations hides subsequent freezes until shutdown.
+	if (std::strstr(cur_record.msg, "[stall] draw gap ") != nullptr) {
+		log_formatter::emit_to_sinks(level, section, cur_record.msg);
+		return;
+	}
+
 	// Generic near-identical coalescing. Decide under the lock but emit OUTSIDE
 	// it: a sink may re-enter the logger (e.g. FileSink logs an error on a failed
 	// fopen), and holding the mutex across the sink call would deadlock.
