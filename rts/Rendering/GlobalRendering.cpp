@@ -1,5 +1,6 @@
 /* This file is part of the Spring engine (GPL v2 or later), see LICENSE.html */
 
+#include <cstdio>
 #include <string>
 #include <sstream>
 #include <iomanip>
@@ -764,6 +765,7 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 		pre = spring_now();
 
 		RenderBuffer::SwapRenderBuffers(); //all RBs are swapped here
+		UniformConstants::GetInstance().SwapBuffers();
 		IStreamBufferConcept::PutBufferLocks();
 
 		//https://stackoverflow.com/questions/68480028/supporting-opengl-screen-capture-by-third-party-applications
@@ -795,15 +797,47 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 
 		FrameMark;
 	}
+	const spring_time postSwap = spring_now();
 	// exclude debug from SCOPED_TIMER("Misc::SwapBuffers");
-	eventHandler.DbgTimingInfo(TIMING_SWAP, pre, spring_now());
+	eventHandler.DbgTimingInfo(TIMING_SWAP, pre, postSwap);
+
+#if defined(__APPLE__) && !defined(HEADLESS)
+	const MacPresent::PresentTimings macPT = MacPresent::GetLastPresentTimings();
+	const float swapMs = (postSwap - pre).toMilliSecsf();
+	if (const char* frameLogPath = getenv("SPRING_MAC_FRAME_LOG")) {
+		static FILE* s_frameLog = nullptr;
+		static bool s_frameLogInit = false;
+		if (!s_frameLogInit) {
+			s_frameLogInit = true;
+			s_frameLog = std::fopen(frameLogPath, "w");
+			if (s_frameLog != nullptr) {
+				static char s_buf[65536];
+				std::setvbuf(s_frameLog, s_buf, _IOFBF, sizeof(s_buf));
+				std::fprintf(s_frameLog, "drawFrame,gapMs,simMs,drawMs,swapMs,readPackMs,fenceWaitMs,metalSubmitMs,lagUsed,skipped\n");
+				std::atexit([]() {
+					if (s_frameLog != nullptr) {
+						std::fflush(s_frameLog);
+						std::fclose(s_frameLog);
+						s_frameLog = nullptr;
+					}
+				});
+			}
+		}
+		if (s_frameLog != nullptr && lastSwapBuffersEnd.toMilliSecsi() > 0) {
+			const float gapMs = (postSwap - lastSwapBuffersEnd).toMilliSecsf();
+			std::fprintf(s_frameLog, "%u,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d\n",
+			             drawFrame, gapMs, lastSimUpdateMs, lastDrawUpdateMs, swapMs,
+			             macPT.readPackMs, macPT.fenceWaitMs, macPT.metalSubmitMs,
+			             macPT.lagUsed, macPT.skipped ? 1 : 0);
+		}
+	}
+#endif
 
 	// Stall detector: draw-frame gaps beyond 150ms land in the infolog with a
 	// timestamped snapshot, so freeze/pause-blur reports match to log lines
 	// (sim catchup vs pause vs slow frame) instead of screenshots. A stall
-	// storm cannot flood the log: the generic repeat-coalescer in the log
-	// backend collapses these structurally-identical lines into periodic
-	// "repeated N more time(s)" rollups (no ad-hoc throttle needed here).
+	// record bypasses repeat-coalescing and is flushed by the file sink so
+	// external samplers can observe each event promptly after execution resumes.
 	// Disable with SPRING_NO_STALL_LOG=1.
 	{
 		static const bool s_stallLog = (getenv("SPRING_NO_STALL_LOG") == nullptr);
@@ -813,7 +847,13 @@ void CGlobalRendering::SwapBuffers(bool allowSwapBuffers, bool clearErrors)
 			if (gapMs > 150.0f) {
 				static uint32_t s_stallCount = 0;
 				++s_stallCount;
+#if defined(__APPLE__) && !defined(HEADLESS)
+				LOG_L(L_WARNING, "[stall] draw gap %.0fms (drawFrame=%u, stalls=%u, sim=%.1fms, draw=%.1fms, swap=%.1fms, pack=%.1fms, fence=%.1fms, metal=%.1fms, lag=%d)",
+				      gapMs, drawFrame, s_stallCount, lastSimUpdateMs, lastDrawUpdateMs, swapMs,
+				      macPT.readPackMs, macPT.fenceWaitMs, macPT.metalSubmitMs, macPT.lagUsed);
+#else
 				LOG_L(L_WARNING, "[stall] draw gap %.0fms (drawFrame=%u, stalls=%u)", gapMs, drawFrame, s_stallCount);
+#endif
 			}
 		}
 	}

@@ -45,6 +45,7 @@
 CONFIG(int, MacPresentDirect).defaultValue(1).minimumValue(0).maximumValue(1).description("macOS: present shader reads the readback ring directly from unified memory (0 = IOSurface staging path). Runtime-changeable so perf A/B legs can share one seeked process.");
 CONFIG(float, MacRenderScale).defaultValue(1.0f).minimumValue(0.5f).maximumValue(1.0f).description("macOS: fraction of the window's pixel resolution the game renders at (0.5-1.0). Below 1.0 the frame is upscaled to the window at present time (see MacUpscaler). Lower = faster readback and rendering. Applied at startup and on window resize.");
 CONFIG(int, MacUpscaler).defaultValue(1).minimumValue(0).maximumValue(1).description("macOS: how a frame rendered below window resolution is upscaled. 0 = plain stretch, 1 = MetalFX spatial upscaler (falls back to plain stretch if unavailable). Runtime-changeable.");
+CONFIG(int, MacPresentNonBlock).defaultValue(1).minimumValue(0).maximumValue(1).description("macOS: allow direct present to pick older completed PBO slots before blocking on lag-2 fence (0 = legacy 100ms lag-2 wait). Runtime-changeable.");
 
 // A truly zero-copy present (render the engine FBO directly into the
 // IOSurface that Metal samples — no readback at all) is blocked on Mesa
@@ -110,6 +111,8 @@ std::atomic<int> presentDirect = {1};
 // presents exactly as before.
 std::atomic<int>  upscalerCfg  = {1};
 std::atomic<bool> renderScaled = {false};
+std::atomic<int>  presentNonBlock = {1};
+MacPresent::PresentTimings lastPresentTimings;
 
 void ApplyUpscaler()
 {
@@ -121,6 +124,10 @@ struct PresentDirectObserver {
 		if (key == "MacUpscaler") {
 			upscalerCfg.store(atoi(value.c_str()), std::memory_order_relaxed);
 			ApplyUpscaler();
+			return;
+		}
+		if (key == "MacPresentNonBlock") {
+			presentNonBlock.store(atoi(value.c_str()) != 0 ? 1 : 0, std::memory_order_relaxed);
 			return;
 		}
 		presentDirect.store(atoi(value.c_str()), std::memory_order_relaxed);
@@ -530,8 +537,12 @@ bool CreateContext(SDL_Window* window)
 	if (configHandler != nullptr) {
 		presentDirect.store(configHandler->GetInt("MacPresentDirect"), std::memory_order_relaxed);
 		upscalerCfg.store(configHandler->GetInt("MacUpscaler"), std::memory_order_relaxed);
+		if (const char* nbEnv = getenv("SPRING_MAC_PRESENT_NONBLOCK"))
+			presentNonBlock.store(atoi(nbEnv) != 0 ? 1 : 0, std::memory_order_relaxed);
+		else
+			presentNonBlock.store(configHandler->GetInt("MacPresentNonBlock") != 0 ? 1 : 0, std::memory_order_relaxed);
 		ApplyUpscaler();
-		configHandler->NotifyOnChange(&presentDirectObserver, {"MacPresentDirect", "MacUpscaler"});
+		configHandler->NotifyOnChange(&presentDirectObserver, {"MacPresentDirect", "MacUpscaler", "MacPresentNonBlock"});
 	}
 
 	// Set up the manual present path now that the layer + context exist.
@@ -1003,13 +1014,14 @@ bool EnsureStagingRing(int w, int h)
 // margin at the maximum lag of 3. Packing into a persistently-mapped buffer
 // is legal GL (unlike a plain mapped one — the bug class behind the reverted
 // async-copy experiment).
-constexpr int DP_RING = 6;
+constexpr int DP_RING = 8;
 unsigned int dpPBO[DP_RING]   = { 0 };
 void*        dpMap[DP_RING]   = { nullptr };
 GLsync       dpFence[DP_RING] = { nullptr };
 size_t dpAllocBytes = 0;
 int    dpW = 0, dpH = 0;
 long   dpFrame = 0;
+long   dpLastPresentedFrame = -1;
 bool   dpFailed = false;
 
 void ReleaseDirectRing()
@@ -1034,6 +1046,7 @@ void ReleaseDirectRing()
 	std::fill(std::begin(dpPBO), std::end(dpPBO), 0);
 	dpW = dpH = 0;
 	dpFrame = 0;
+	dpLastPresentedFrame = -1;
 }
 
 bool EnsureDirectRing(int w, int h)
@@ -1080,6 +1093,7 @@ bool EnsureDirectRing(int w, int h)
 	dpW = w;
 	dpH = h;
 	dpFrame = 0;
+	dpLastPresentedFrame = -1;
 
 	static bool logged = false;
 	if (!logged) {
@@ -1102,8 +1116,18 @@ bool DirectPresentFrame(int rdW, int rdH, GLenum readFormat, int lagFrames)
 		return false;
 	}
 
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	lastPresentTimings = {};
+	const spring_time tPackStart = spring_now();
+
 	const int cur = (int)(dpFrame % DP_RING);
+	if (dpFrame >= DP_RING && dpFence[cur] != nullptr) {
+		// Ensure the 8-frame-old slot is no longer being packed before reusing it.
+		const spring_time tCurWait0 = spring_now();
+		glClientWaitSync(dpFence[cur], 0, 100000000ull);
+		lastPresentTimings.fenceWaitMs += (spring_now() - tCurWait0).toMilliSecsf();
+	}
+
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, dpPBO[cur]);
 	glReadPixels(0, 0, rdW, rdH, readFormat, GL_UNSIGNED_BYTE, nullptr);
 	// a silently-failing pack presents stale frames (the async-copy flicker
@@ -1121,46 +1145,86 @@ bool DirectPresentFrame(int rdW, int rdH, GLenum readFormat, int lagFrames)
 		glDeleteSync(dpFence[cur]);
 	dpFence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 	glFlush(); // submit the pack now; otherwise it rides the NEXT frame's flush
+	const spring_time tAfterPack = spring_now();
+	lastPresentTimings.readPackMs = (tAfterPack - tPackStart).toMilliSecsf();
 
 	bool presented = true;
 	if (dpFrame >= lagFrames) {
-		// Metal must not read pages the pack compute is still writing. The
-		// CPU map used to guarantee this implicitly by blocking until the
-		// pack completed — and that block doubled as PIPELINE BACKPRESSURE:
-		// removing it entirely (tried: present newest-completed slot, skip
-		// when none) let the main thread run ahead until the GPU sat 5+
-		// frames deep and most presents were SKIPPED — high "rendered" fps,
-		// stale glass. Smoothness is the product, so the wait stays; the
-		// copy removal is still a win everywhere the GPU keeps up.
-		int old = (int)((dpFrame - lagFrames) % DP_RING);
-		if (dpFence[old] != nullptr &&
-		    glClientWaitSync(dpFence[old], GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) {
-			static uint64_t fenceWaits = 0;
-			++fenceWaits;
-			// L_INFO, not L_WARNING: this fires whenever the GPU render can't keep
-			// the frame budget (a normal perf symptom on a heavy scene, not an
-			// error). At L_WARNING it spammed the on-screen console; keep it in the
-			// log (rate-limited to powers of two) for perf diagnosis only.
-			if ((fenceWaits & (fenceWaits - 1)) == 0) // log 1,2,4,8,...
-				LOG_L(L_INFO, "[MacPresent] lag-%d pack fence not signaled — waiting (GPU behind, x%llu)",
-				        lagFrames, (unsigned long long)fenceWaits);
-			if (glClientWaitSync(dpFence[old], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull) == GL_TIMEOUT_EXPIRED) {
-				// pathological (>100ms): use the newest COMPLETED older slot
-				// instead of reading a buffer mid-write; skip if none
-				old = -1;
-				for (int k = lagFrames + 1; k <= (int)std::min<long>(dpFrame, DP_RING - 2); ++k) {
-					const int cand = (int)((dpFrame - k) % DP_RING);
-					if (dpFence[cand] == nullptr ||
-					    glClientWaitSync(dpFence[cand], GL_SYNC_FLUSH_COMMANDS_BIT, 0) != GL_TIMEOUT_EXPIRED) {
-						old = cand;
-						break;
+		const spring_time tWaitStart = spring_now();
+		int old = -1;
+		long chosenFrame = -1;
+		const bool nonBlock = (presentNonBlock.load(std::memory_order_relaxed) != 0);
+
+		if (nonBlock) {
+			// Opportunistically select the newest completed frame in [lagFrames .. DP_RING-4]
+			// without blocking on lag-2 whenever GPU completions lag 2-4 frames behind.
+			const int maxProbeLag = std::min<int>((int)dpFrame, DP_RING - 4);
+			for (int k = lagFrames; k <= maxProbeLag; ++k) {
+				const long candFrame = dpFrame - k;
+				if (candFrame <= dpLastPresentedFrame)
+					break;
+				const int cand = (int)(candFrame % DP_RING);
+				if (dpFence[cand] == nullptr ||
+				    glClientWaitSync(dpFence[cand], 0, 0) != GL_TIMEOUT_EXPIRED) {
+					old = cand;
+					chosenFrame = candFrame;
+					lastPresentTimings.lagUsed = k;
+					break;
+				}
+			}
+			// Apply bounded backpressure once the GPU is >= 4 frames behind so CPU does
+			// not outrun the GPU indefinitely, without hitting 100ms stalls per frame.
+			if (old < 0 && dpFrame >= maxProbeLag) {
+				const long bpFrame = dpFrame - maxProbeLag;
+				if (bpFrame > dpLastPresentedFrame) {
+					const int bpSlot = (int)(bpFrame % DP_RING);
+					if (dpFence[bpSlot] != nullptr &&
+					    glClientWaitSync(dpFence[bpSlot], 0, 20000000ull) != GL_TIMEOUT_EXPIRED) {
+						old = bpSlot;
+						chosenFrame = bpFrame;
+						lastPresentTimings.lagUsed = maxProbeLag;
+					}
+				}
+			}
+		} else {
+			old = (int)((dpFrame - lagFrames) % DP_RING);
+			chosenFrame = dpFrame - lagFrames;
+			lastPresentTimings.lagUsed = lagFrames;
+			if (dpFence[old] != nullptr &&
+			    glClientWaitSync(dpFence[old], GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) {
+				static uint64_t fenceWaits = 0;
+				++fenceWaits;
+				if ((fenceWaits & (fenceWaits - 1)) == 0)
+					LOG_L(L_INFO, "[MacPresent] lag-%d pack fence not signaled — waiting (GPU behind, x%llu)",
+					        lagFrames, (unsigned long long)fenceWaits);
+				if (glClientWaitSync(dpFence[old], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull) == GL_TIMEOUT_EXPIRED) {
+					old = -1;
+					for (int k = lagFrames + 1; k <= (int)std::min<long>(dpFrame, DP_RING - 2); ++k) {
+						const int cand = (int)((dpFrame - k) % DP_RING);
+						if (dpFence[cand] == nullptr ||
+						    glClientWaitSync(dpFence[cand], GL_SYNC_FLUSH_COMMANDS_BIT, 0) != GL_TIMEOUT_EXPIRED) {
+							old = cand;
+							chosenFrame = dpFrame - k;
+							lastPresentTimings.lagUsed = k;
+							break;
+						}
 					}
 				}
 			}
 		}
-		if (old >= 0)
+
+		const spring_time tAfterWait = spring_now();
+		lastPresentTimings.fenceWaitMs += (tAfterWait - tWaitStart).toMilliSecsf();
+
+		if (old >= 0) {
 			presented = MacMetalPresent_PresentPixelBuffer(dpMap[old], dpAllocBytes, rdW, rdH,
 			                                               readFormat == GL_RGBA, true);
+			if (presented)
+				dpLastPresentedFrame = chosenFrame;
+			lastPresentTimings.metalSubmitMs = (spring_now() - tAfterWait).toMilliSecsf();
+		} else {
+			lastPresentTimings.skipped = true;
+		}
 	}
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 
@@ -1176,6 +1240,11 @@ bool DirectPresentFrame(int rdW, int rdH, GLenum readFormat, int lagFrames)
 
 
 namespace MacPresent {
+
+PresentTimings GetLastPresentTimings()
+{
+	return lastPresentTimings;
+}
 
 bool PresentFrame()
 {

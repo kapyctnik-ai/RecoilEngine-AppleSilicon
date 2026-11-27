@@ -148,6 +148,8 @@ public:
 	spring_time lastFrameStart;
 
 	spring_time lastSwapBuffersEnd;
+	float lastSimUpdateMs = 0.0f;
+	float lastDrawUpdateMs = 0.0f;
 
 	/// 0.001f * gu->simFPS, used for rendering
 	float weightedSpeedFactor;

@@ -56,7 +56,7 @@ static id<MTLSamplerState>        g_linearSampler   = nil;
 // Path 3: direct pixel-buffer present. MTLBuffer wraps of the engine's
 // persistently-mapped PBO ring, cached by base address (newBufferWithBytesNoCopy
 // is not free — wrap once, reuse every frame).
-#define PB_WRAP_MAX 8
+#define PB_WRAP_MAX 16
 static struct { void* base; size_t len; id<MTLBuffer> buf; } g_pbWraps[PB_WRAP_MAX];
 static int                        g_pbWrapCount     = 0;
 static id<MTLRenderPipelineState> g_pbPSO           = nil; // non-flipped

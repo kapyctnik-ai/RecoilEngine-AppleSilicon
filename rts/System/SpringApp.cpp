@@ -917,11 +917,16 @@ bool SpringApp::Update()
 	if (!activeController->Draw())
 		return true;
 	#else
+	const spring_time tSimStart = spring_now();
 	// sic; Update can set the controller to null
 	retc = (        activeController == nullptr || activeController->Update());
+	const spring_time tDrawStart = spring_now();
 
 	auto lock = CLoadLock::GetUniqueLock();
 	swap = (retc && activeController != nullptr && activeController->Draw());
+	const spring_time tDrawEnd = spring_now();
+	globalRendering->lastSimUpdateMs = (tDrawStart - tSimStart).toMilliSecsf();
+	globalRendering->lastDrawUpdateMs = (tDrawEnd - tDrawStart).toMilliSecsf();
 	#endif
 
 	// always swap by default, not doing so can upset some drivers

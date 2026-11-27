@@ -66,6 +66,15 @@ namespace MacPresent {
 	// SDL_GL_SwapWindow.
 	bool PresentFrame();
 
+	struct PresentTimings {
+		float readPackMs = 0.0f;
+		float fenceWaitMs = 0.0f;
+		float metalSubmitMs = 0.0f;
+		int lagUsed = 0;
+		bool skipped = false;
+	};
+	PresentTimings GetLastPresentTimings();
+
 #ifdef SPRING_MAC_DIAGNOSTICS
 	// SPRING_FRAME_CAPTURE: headless verification capture of the default FBO
 	// (runs even when the actual present is suppressed)
