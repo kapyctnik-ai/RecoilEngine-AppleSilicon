@@ -109,6 +109,7 @@ public:
 		UpdateParams();
 	}
 	void Bind();
+	void SwapBuffers();
 
 	const std::string& GetGLSLDefinition(int idx) const { return glslDefinitions[idx]; }
 private:

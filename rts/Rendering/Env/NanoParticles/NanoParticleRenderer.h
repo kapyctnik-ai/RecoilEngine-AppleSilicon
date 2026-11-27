@@ -4,11 +4,13 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "NanoParticleDefs.h"
 
 #include "Rendering/GL/myGL.h"
+#include "Rendering/GL/StreamBuffer.h"
 #include "Rendering/GL/VAO.h"
 #include "Rendering/GL/VBO.h"
 #include "System/UnorderedMap.hpp"
@@ -79,12 +81,14 @@ private:
 	 * instead of one per half.
 	 */
 	struct InstanceBuffer {
-		VBO vbo{GL_ARRAY_BUFFER};
+		std::unique_ptr<IStreamBuffer<InstanceVertex>> streamBuf;
 		VAO vao;
-		/// Vertices the buffer can hold.
+		/// Vertices the buffer can hold per ring slot.
 		std::size_t capacity = 0;
 		/// Vertices to draw: own/allied followed by enemy.
 		std::size_t count = 0;
+		uint32_t drawBaseOffset = 0;
+		bool hasUploaded = false;
 
 		void Kill();
 	};

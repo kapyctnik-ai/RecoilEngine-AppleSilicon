@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 
 #include "NanoParticleConfig.h"
 #include "NanoParticleSystem.h"
@@ -98,10 +99,12 @@ namespace {
 
 void Renderer::InstanceBuffer::Kill()
 {
-	vbo.Release();
+	streamBuf.reset();
 	vao.Delete();
 	capacity = 0;
 	count = 0;
+	drawBaseOffset = 0;
+	hasUploaded = false;
 }
 
 
@@ -283,6 +286,7 @@ void Renderer::KillShader()
 
 	// the VAO encodes which attribute layout the dead program expected
 	instanceBuffer.vao.Delete();
+	instanceBuffer.hasUploaded = false;
 
 	uploadedGeneration = 0;
 	persistentDirty = true;
@@ -354,7 +358,8 @@ void Renderer::SetupInstanceVAO()
 		glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(TemplateVertex), VA_TYPE_OFFSET(TemplateVertex, isGlow));
 	}
 
-	instanceBuffer.vbo.Bind();
+	if (instanceBuffer.streamBuf)
+		instanceBuffer.streamBuf->Bind();
 
 	// one instance per particle in the instanced path, one vertex per particle otherwise
 	const GLuint divisor = usesGeometryShader ? 0 : 1;
@@ -368,7 +373,8 @@ void Renderer::SetupInstanceVAO()
 	glVertexAttribPointer (instanceBase + 2, 4, GL_FLOAT,         GL_FALSE, sizeof(InstanceVertex), VA_TYPE_OFFSET(InstanceVertex, frames));
 	glVertexAttribPointer (instanceBase + 3, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(InstanceVertex), VA_TYPE_OFFSET(InstanceVertex, color));
 
-	instanceBuffer.vbo.Unbind();
+	if (instanceBuffer.streamBuf)
+		instanceBuffer.streamBuf->Unbind();
 
 	if (!usesGeometryShader)
 		templateVBO.Unbind();
@@ -391,33 +397,50 @@ void Renderer::Upload(bool persistentChanged)
 	if (instanceBuffer.count == 0)
 		return;
 
-	// a reallocation drops what was already in the buffer, so both halves go again
-	bool rewriteAll = persistentChanged;
+	bool needsVaoSetup = (instanceBuffer.vao.GetIdRaw() == 0);
+	bool needsUpload = persistentChanged || transientCount > 0 || !instanceBuffer.hasUploaded;
 
 	if (instanceBuffer.capacity < instanceBuffer.count) {
 		instanceBuffer.capacity = std::bit_ceil(instanceBuffer.count);
-		rewriteAll = true;
+		needsUpload = true;
 	}
 
-	instanceBuffer.vbo.Bind();
-
-	if (instanceBuffer.vbo.GetSize() < instanceBuffer.capacity * sizeof(InstanceVertex)) {
-		instanceBuffer.vbo.New(instanceBuffer.capacity * sizeof(InstanceVertex), GL_STREAM_DRAW);
-		rewriteAll = true;
+	if (!instanceBuffer.streamBuf) {
+		IStreamBufferConcept::StreamBufferCreationParams p;
+		p.target = GL_ARRAY_BUFFER;
+		p.numElems = static_cast<uint32_t>(instanceBuffer.capacity);
+		p.name = "NanoParticles";
+		const bool canPersist = globalRendering->supportPersistentMapping && (usesGeometryShader || GLAD_GL_VERSION_4_2);
+		p.type = canPersist ? IStreamBufferConcept::Types::SB_PERSISTENTMAP : IStreamBufferConcept::Types::SB_BUFFERSUBDATA;
+		p.coherent = canPersist;
+		p.numBuffers = canPersist ? 6u : 1u;
+		p.optimizeForStreaming = true;
+		instanceBuffer.streamBuf = IStreamBuffer<InstanceVertex>::CreateInstance(p);
+		needsVaoSetup = true;
+		needsUpload = true;
+	} else if (instanceBuffer.streamBuf->GetByteSize() < instanceBuffer.capacity * sizeof(InstanceVertex)) {
+		instanceBuffer.streamBuf->Resize(static_cast<uint32_t>(instanceBuffer.capacity));
+		needsVaoSetup = true;
+		needsUpload = true;
 	}
 
-	if (rewriteAll && persistentCount > 0)
-		instanceBuffer.vbo.SetBufferSubData(0, persistentCount * sizeof(InstanceVertex), persistentVertices.data());
+	if (needsVaoSetup)
+		SetupInstanceVAO();
 
+	if (!needsUpload)
+		return;
+
+	InstanceVertex* dst = instanceBuffer.streamBuf->Map(nullptr, 0, static_cast<uint32_t>(instanceBuffer.count));
+	if (persistentCount > 0)
+		std::memcpy(dst, persistentVertices.data(), persistentCount * sizeof(InstanceVertex));
 	// the enemy half trails the own/allied one so a single draw covers both
 	if (transientCount > 0)
-		instanceBuffer.vbo.SetBufferSubData(persistentCount * sizeof(InstanceVertex), transientCount * sizeof(InstanceVertex), transientVertices.data());
+		std::memcpy(dst + persistentCount, transientVertices.data(), transientCount * sizeof(InstanceVertex));
+	instanceBuffer.streamBuf->Unmap();
 
-	instanceBuffer.vbo.Unbind();
-
-	// the VAO records the buffer binding, so it has to come after the first New()
-	if (instanceBuffer.vao.GetIdRaw() == 0)
-		SetupInstanceVAO();
+	instanceBuffer.drawBaseOffset = instanceBuffer.streamBuf->BufferElemOffset();
+	instanceBuffer.hasUploaded = true;
+	instanceBuffer.streamBuf->SwapBuffer();
 }
 
 void Renderer::DrawOnMinimap() const
@@ -465,7 +488,9 @@ void Renderer::DrawInstances() const
 	instanceBuffer.vao.Bind();
 
 	if (usesGeometryShader) {
-		glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(instanceBuffer.count));
+		glDrawArrays(GL_POINTS, static_cast<GLint>(instanceBuffer.drawBaseOffset), static_cast<GLsizei>(instanceBuffer.count));
+	} else if (GLAD_GL_VERSION_4_2) {
+		glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, static_cast<GLsizei>(GetTemplateVertices().size()), static_cast<GLsizei>(instanceBuffer.count), static_cast<GLuint>(instanceBuffer.drawBaseOffset));
 	} else {
 		glDrawArraysInstanced(GL_TRIANGLES, 0, static_cast<GLsizei>(GetTemplateVertices().size()), static_cast<GLsizei>(instanceBuffer.count));
 	}

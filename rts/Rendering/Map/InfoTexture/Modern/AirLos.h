@@ -22,7 +22,7 @@ public:
 	void Update() override;
 	bool IsUpdateNeeded() override { return true; }
 private:
-	GL::Texture2D uploadTex;
+	InfoTexUploadRing uploadRing;
 };
 
 #endif // _AIRLOS_TEXTURE_H

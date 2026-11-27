@@ -1,5 +1,8 @@
 #include "StreamBuffer.h"
 
+#include <algorithm>
+#include <array>
+
 #include "VBO.h"
 
 #include "System/ContainerUtil.h"
@@ -25,6 +28,44 @@ const uint32_t IStreamBufferConcept::DEFAULT_NUM_BUFFERS = []() -> uint32_t {
 //////////////////////////////////////////////////////////////////////
 
 
+namespace {
+	struct FrameSyncSlot {
+		uint64_t gen = 0;
+		GLsync sync = nullptr;
+	};
+	constexpr uint32_t FRAME_FENCE_SLOTS = 64;
+	std::array<FrameSyncSlot, FRAME_FENCE_SLOTS> s_frameFences = {};
+	uint64_t s_curFrameGen = 1;
+	uint64_t s_signaledFrameGen = 0;
+
+	void WaitSyncObject(GLsync& syncObj, uint32_t bufId, const char* bufName)
+	{
+		if (!glIsSync(syncObj)) {
+			syncObj = nullptr;
+			return;
+		}
+		// Non-flushing 0-timeout check avoids triggering Mesa _tc_sync() when already complete
+		GLenum waitReturn = glClientWaitSync(syncObj, 0, 0);
+		if (waitReturn != GL_ALREADY_SIGNALED && waitReturn != GL_CONDITION_SATISFIED) {
+			uint32_t gWaitCount = 0;
+			while (true) {
+				// block up to 250us per call instead of a 1ns spin: every
+				// glClientWaitSync round-trips the driver (expensive on zink), and an
+				// unsignaled fence used to burn thousands of calls per frame here
+				waitReturn = glClientWaitSync(syncObj, GL_SYNC_FLUSH_COMMANDS_BIT, 250000);
+				if (waitReturn == GL_ALREADY_SIGNALED || waitReturn == GL_CONDITION_SATISFIED)
+					break;
+
+				gWaitCount++;
+			}
+			if (gWaitCount > 0)
+				LOG_L(L_DEBUG, "[IStreamBuffer::WaitBuffer] Detected non-zero (%u) wait spins on stream buffer (%u, %s). Consider increasing numBuffers", gWaitCount, bufId, bufName);
+		}
+		glDeleteSync(syncObj);
+		syncObj = nullptr;
+	}
+}
+
 // To make sure that you don't stomp
 // all over data that hasn't been used yet, you can insert a fence right after the
 // last command that might read from a buffer, and then issue a call to
@@ -32,18 +73,43 @@ const uint32_t IStreamBufferConcept::DEFAULT_NUM_BUFFERS = []() -> uint32_t {
 void IStreamBufferConcept::PutBufferLocks()
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	if (lockList.empty())
+	if (!lockList.empty()) {
+		spring::VectorSortUnique(lockList);
+
+		for (auto& so : lockList) {
+			if (glIsSync(*so))
+				glDeleteSync(*so);
+
+			*so = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		}
+		lockList.clear();
+	}
+
+	if (genLockList.empty())
 		return;
 
-	spring::VectorSortUnique(lockList);
+	spring::VectorSortUnique(genLockList);
 
-	for (auto& so : lockList) {
-		if (glIsSync(*so))
-			glDeleteSync(*so);
-
-		*so = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	// All stream buffers locked at this swap point share one GLsync generation,
+	// so waiting once next frame clears every buffer locked in this batch without
+	// repeating glClientWaitSync / Mesa _tc_sync() per RenderBuffer.
+	const uint64_t gen = s_curFrameGen++;
+	auto& slot = s_frameFences[gen & (FRAME_FENCE_SLOTS - 1)];
+	if (slot.gen > 0 && glIsSync(slot.sync)) {
+		if (slot.gen > s_signaledFrameGen) {
+			WaitSyncObject(slot.sync, 0, "FrameBatchEvict");
+			s_signaledFrameGen = slot.gen;
+		} else {
+			glDeleteSync(slot.sync);
+			slot.sync = nullptr;
+		}
 	}
-	lockList.clear();
+	slot.gen = gen;
+	slot.sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+	for (uint64_t* pGen : genLockList)
+		*pGen = gen;
+	genLockList.clear();
 }
 
 IStreamBufferConcept::IStreamBufferConcept(StreamBufferCreationParams p, std::string_view bufferTypeName)
@@ -70,25 +136,38 @@ void IStreamBufferConcept::QueueLockBuffer(GLsync& syncObj) const
 void IStreamBufferConcept::WaitBuffer(GLsync& syncObj) const
 {
 	RECOIL_DETAILED_TRACY_ZONE;
-	if (!glIsSync(syncObj))
+	WaitSyncObject(syncObj, id, name.c_str());
+}
+
+void IStreamBufferConcept::QueueLockGen(uint64_t& lockGen) const
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	genLockList.emplace_back(&lockGen);
+}
+
+void IStreamBufferConcept::UnqueueLockGen(uint64_t& lockGen) const
+{
+	std::erase(genLockList, &lockGen);
+}
+
+void IStreamBufferConcept::WaitLockGen(uint64_t& lockGen) const
+{
+	RECOIL_DETAILED_TRACY_ZONE;
+	if (lockGen == 0)
 		return;
 
-	uint32_t gWaitCount = 0;
-	while (true) {
-		// block up to 250us per call instead of a 1ns spin: every
-		// glClientWaitSync round-trips the driver (expensive on zink), and an
-		// unsignaled fence used to burn thousands of calls per frame here
-		GLenum waitReturn = glClientWaitSync(syncObj, GL_SYNC_FLUSH_COMMANDS_BIT, 250000);
-		if (waitReturn == GL_ALREADY_SIGNALED || waitReturn == GL_CONDITION_SATISFIED)
-			break;
+	const uint64_t targetGen = lockGen;
+	lockGen = 0;
 
-		gWaitCount++;
-	}
-	glDeleteSync(syncObj);
-	syncObj = {};
+	if (targetGen <= s_signaledFrameGen)
+		return;
 
-	if (gWaitCount > 0)
-		LOG_L(L_DEBUG, "[IStreamBuffer::WaitBuffer] Detected non-zero (%u) wait spins on stream buffer (%u, %s). Consider increasing numBuffers", gWaitCount, id, name.c_str());
+	auto& slot = s_frameFences[targetGen & (FRAME_FENCE_SLOTS - 1)];
+	if (slot.gen == targetGen && glIsSync(slot.sync))
+		WaitSyncObject(slot.sync, id, name.c_str());
+
+	if (targetGen > s_signaledFrameGen)
+		s_signaledFrameGen = targetGen;
 }
 
 void IStreamBufferConcept::CreateBuffer(uint32_t byteBufferSize, uint32_t newUsage)

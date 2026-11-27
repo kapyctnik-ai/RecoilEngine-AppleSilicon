@@ -347,11 +347,22 @@ void ModelUniformsUploader::Init()
 	if (!globalRendering->haveGL4)
 		return;
 
+#ifdef __APPLE__
+	const bool usePersistent = globalRendering->supportPersistentMapping &&
+		(getenv("SPRING_MAC_STREAM_BUFFERS") == nullptr || atoi(getenv("SPRING_MAC_STREAM_BUFFERS")) != 0);
+	const auto sbType = usePersistent
+		? IStreamBufferConcept::Types::SB_PERSISTENTMAP
+		: IStreamBufferConcept::Types::SB_BUFFERSUBDATA;
+	const uint32_t numBufs = usePersistent ? Impl::PERSISTENT_MAPPING_BUFFERING : 1u;
+#else
+	const auto sbType = IStreamBufferConcept::Types::SB_BUFFERSUBDATA;
+	const uint32_t numBufs = 1u;
+#endif
 	Impl::InitCommon<MyDataType>(
 		ssbo,
 		modelUniformsStorage,
 		MATUNI_SSBO_BINDING_IDX, ELEM_COUNT0, ELEM_COUNTI,
-		IStreamBufferConcept::Types::SB_BUFFERSUBDATA, true, 1,
+		sbType, true, numBufs,
 		className
 	);
 }

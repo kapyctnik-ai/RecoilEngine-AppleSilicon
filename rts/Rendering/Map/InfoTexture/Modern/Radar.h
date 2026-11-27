@@ -23,8 +23,8 @@ public:
 	void Update() override;
 	bool IsUpdateNeeded() override { return true; }
 private:
-	GL::Texture2D uploadTexRadar;
-	GL::Texture2D uploadTexJammer;
+	InfoTexUploadRing uploadRingRadar;
+	InfoTexUploadRing uploadRingJammer;
 };
 
 #endif // _RADAR_TEXTURE_H

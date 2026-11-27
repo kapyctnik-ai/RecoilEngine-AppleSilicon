@@ -66,6 +66,9 @@ protected:
 	void DeleteBuffer();
 	void QueueLockBuffer(GLsync& syncObj) const;
 	void WaitBuffer(GLsync& syncObj) const;
+	void QueueLockGen(uint64_t& lockGen) const;
+	void UnqueueLockGen(uint64_t& lockGen) const;
+	void WaitLockGen(uint64_t& lockGen) const;
 protected:
 	const std::string name;
 	uint32_t target;
@@ -79,6 +82,7 @@ protected:
 protected:
 	inline static bool reportType = false;
 	inline static std::vector<GLsync*> lockList = {};
+	inline static std::vector<uint64_t*> genLockList = {};
 public:
 #ifdef __APPLE__
 	// Runtime-configurable ring depth (SPRING_MAC_STREAM_BUFFERING, default 3
@@ -342,14 +346,16 @@ public:
 		this->CreateBufferStorage(numBuffers * this->byteSize,
 			GL_MAP_WRITE_BIT | GL_CLIENT_STORAGE_BIT);
 
-		fences.resize(numBuffers);
-		for (auto& fence : fences)
-			this->QueueLockBuffer(fence);
+		fenceGens.assign(numBuffers, 0);
+		for (auto& fg : fenceGens)
+			this->QueueLockGen(fg);
 	}
 
 	void Kill(bool deleteBuffer) override {
-		for (auto& fence : fences)
-			this->WaitBuffer(fence);
+		for (auto& fg : fenceGens) {
+			this->UnqueueLockGen(fg);
+			this->WaitLockGen(fg);
+		}
 		glFinish(); //just in case
 
 		this->DeleteBuffer(); //delete regardless because of immutability
@@ -359,7 +365,7 @@ public:
 	T* Map(const T* clientPtr, uint32_t elemOffset, uint32_t elemCount) override {
 		IStreamBuffer<T>::Map(clientPtr, elemOffset, elemCount);
 
-		this->WaitBuffer(fences[this->allocIdx]);
+		this->WaitLockGen(fenceGens[this->allocIdx]);
 
 		this->Bind();
 		T* ptr = reinterpret_cast<T*>(glMapBufferRange(
@@ -391,13 +397,13 @@ public:
 	}
 
 	void SwapBuffer() override {
-		this->QueueLockBuffer(fences[this->allocIdx]);
+		this->QueueLockGen(fenceGens[this->allocIdx]);
 		this->allocIdx = (this->allocIdx + 1) % numBuffers;
 	};
 private:
 	uint32_t numBuffers;
 	const bool coherent;
-	std::vector<GLsync> fences;
+	std::vector<uint64_t> fenceGens;
 };
 
 template<typename T>
@@ -430,14 +436,16 @@ public:
 		assert(ptrBase);
 		this->Unbind();
 
-		fences.resize(numBuffers);
-		for (auto& fence : fences)
-			this->QueueLockBuffer(fence);
+		fenceGens.assign(numBuffers, 0);
+		for (auto& fg : fenceGens)
+			this->QueueLockGen(fg);
 	}
 
 	void Kill(bool deleteBuffer) override {
-		for (auto& fence : fences)
-			this->WaitBuffer(fence);
+		for (auto& fg : fenceGens) {
+			this->UnqueueLockGen(fg);
+			this->WaitLockGen(fg);
+		}
 		glFinish(); //just in case
 
 		this->Bind();
@@ -457,9 +465,9 @@ public:
 		IStreamBuffer<T>::Map(clientPtr, elemOffset, elemCount);
 		assert(ptrBase);
 
-		this->WaitBuffer(fences[this->allocIdx]);
+		this->WaitLockGen(fenceGens[this->allocIdx]);
 
-		T* ptr = ptrBase + this->allocIdx * this->numElements + this->mapElemOffet;
+		T* ptr = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(ptrBase) + static_cast<size_t>(this->allocIdx) * this->byteSize) + this->mapElemOffet;
 
 		return ptr;
 	}
@@ -482,14 +490,14 @@ public:
 	}
 
 	void SwapBuffer() override {
-		this->QueueLockBuffer(fences[this->allocIdx]);
+		this->QueueLockGen(fenceGens[this->allocIdx]);
 		this->allocIdx = (this->allocIdx + 1) % numBuffers;
 	};
 private:
 	uint32_t numBuffers;
 	T* ptrBase;
 	const bool coherent;
-	std::vector<GLsync> fences;
+	std::vector<uint64_t> fenceGens;
 };
 
 template<typename T>
@@ -518,13 +526,15 @@ public:
 
 		this->Bind();
 
-		fences.resize(numBuffers);
-		for (auto& fence : fences)
-			IStreamBufferConcept::QueueLockBuffer(fence);
+		fenceGens.assign(numBuffers, 0);
+		for (auto& fg : fenceGens)
+			IStreamBufferConcept::QueueLockGen(fg);
 	}
 	void Kill(bool deleteBuffer) override {
-		for (auto& fence : fences)
-			this->WaitBuffer(fence);
+		for (auto& fg : fenceGens) {
+			this->UnqueueLockGen(fg);
+			this->WaitLockGen(fg);
+		}
 
 		this->Unbind();
 		glFinish();
@@ -539,9 +549,9 @@ public:
 		IStreamBuffer<T>::Map(clientPtr, elemOffset, elemCount);
 		assert(ptrBase);
 
-		this->WaitBuffer(fences[this->allocIdx]);
+		this->WaitLockGen(fenceGens[this->allocIdx]);
 
-		T* ptr = ptrBase + this->allocIdx * this->numElements + this->mapElemOffet;
+		T* ptr = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(ptrBase) + static_cast<size_t>(this->allocIdx) * this->byteSize) + this->mapElemOffet;
 		return ptr;
 	}
 
@@ -552,13 +562,13 @@ public:
 	}
 
 	void SwapBuffer() override {
-		this->QueueLockBuffer(fences[this->allocIdx]);
+		this->QueueLockGen(fenceGens[this->allocIdx]);
 		this->allocIdx = (this->allocIdx + 1) % numBuffers;
 	};
 private:
 	uint32_t numBuffers;
 	T* ptrBase;
-	std::vector<GLsync> fences;
+	std::vector<uint64_t> fenceGens;
 
 	static constexpr uint32_t ALIGN_PINNED_MEMORY_SIZE = 4096;
 };

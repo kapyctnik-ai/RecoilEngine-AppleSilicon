@@ -811,6 +811,9 @@ inline void TypedRenderBuffer<T>::UploadVBO()
 		LOG_L(L_DEBUG, "[TypedRenderBuffer<%s>::%s] Increase the number of elements here!", vboTypeName, __func__);
 		vbo->Resize(static_cast<uint32_t>(verts.capacity()));
 		vertCount0 = verts.capacity();
+		vboUploadIndex = 0;
+		elemsCount = verts.size();
+		InitVAO();
 	}
 
 	//update on the GPU
@@ -837,6 +840,9 @@ inline void TypedRenderBuffer<T>::UploadEBO()
 		LOG_L(L_DEBUG, "[TypedRenderBuffer<%s>::%s] Increase the number of elements here!", vboTypeName, __func__);
 		ebo->Resize(static_cast<uint32_t>(indcs.capacity()));
 		elemCount0 = indcs.capacity();
+		eboUploadIndex = 0;
+		elemsCount = indcs.size();
+		InitVAO();
 	}
 
 	//update on the GPU
@@ -905,7 +911,7 @@ inline void TypedRenderBuffer<T>::DrawElements(uint32_t mode, bool rewind)
 	assert(vao.GetIdRaw() > 0);
 #endif
 	vao.Bind();
-	glDrawElements(mode, static_cast<GLsizei>(indcsCount), GL_UNSIGNED_INT, BUFFER_OFFSET(uint32_t, ebo->BufferElemOffset() + eboStartIndex));
+	glDrawElementsBaseVertex(mode, static_cast<GLsizei>(indcsCount), GL_UNSIGNED_INT, BUFFER_OFFSET(uint32_t, ebo->BufferElemOffset() + eboStartIndex), static_cast<GLint>(vbo->BufferElemOffset()));
 	vao.Unbind();
 	#undef BUFFER_OFFSET
 
@@ -936,7 +942,7 @@ inline void TypedRenderBuffer<T>::DrawElementsRange(uint32_t mode, size_t eboRan
 	assert(vao.GetIdRaw() > 0);
 #endif
 	vao.Bind();
-	glDrawElements(mode, static_cast<GLsizei>(eboRangeCount), GL_UNSIGNED_INT, reinterpret_cast<void*>(sizeof(uint32_t) * (ebo->BufferElemOffset() + eboRangeStart)));
+	glDrawElementsBaseVertex(mode, static_cast<GLsizei>(eboRangeCount), GL_UNSIGNED_INT, reinterpret_cast<void*>(sizeof(uint32_t) * (ebo->BufferElemOffset() + eboRangeStart)), static_cast<GLint>(vbo->BufferElemOffset()));
 	vao.Unbind();
 
 	numSubmits[1] += 1;
@@ -989,12 +995,26 @@ inline void TypedRenderBuffer<T>::CondInit()
 	if (vao.GetIdRaw() > 0)
 		return;
 
+	auto effectiveType = bufferType;
+	bool useCoherent = false;
+	uint32_t ringBuffers = IStreamBufferConcept::DEFAULT_NUM_BUFFERS;
+#ifdef __APPLE__
+	static const bool s_rbPersistent = (getenv("SPRING_MAC_STREAM_BUFFERS") == nullptr || atoi(getenv("SPRING_MAC_STREAM_BUFFERS")) != 0);
+	if (s_rbPersistent && !readOnly && bufferType == bufferTypeDefault && globalRendering->supportPersistentMapping) {
+		effectiveType = IStreamBufferConcept::Types::SB_PERSISTENTMAP;
+		useCoherent = true;
+		ringBuffers = 6u;
+	}
+#endif
+
 	if (vertCount0 > 0) {
 		IStreamBufferConcept::StreamBufferCreationParams p;
 		p.target = GL_ARRAY_BUFFER;
 		p.numElems = static_cast<uint32_t>(vertCount0);
 		p.name = std::string(vboTypeName);
-		p.type = bufferType;
+		p.type = effectiveType;
+		p.coherent = useCoherent;
+		p.numBuffers = ringBuffers;
 		p.optimizeForStreaming = optimizeForStreaming;
 
 		vbo = IStreamBuffer<VertType>::CreateInstance(p);
@@ -1005,7 +1025,9 @@ inline void TypedRenderBuffer<T>::CondInit()
 		p.target = GL_ELEMENT_ARRAY_BUFFER;
 		p.numElems = static_cast<uint32_t>(elemCount0);
 		p.name = std::string(vboTypeName);
-		p.type = bufferType;
+		p.type = effectiveType;
+		p.coherent = useCoherent;
+		p.numBuffers = ringBuffers;
 		p.optimizeForStreaming = optimizeForStreaming;
 
 		ebo = IStreamBuffer<IndcType>::CreateInstance(p);

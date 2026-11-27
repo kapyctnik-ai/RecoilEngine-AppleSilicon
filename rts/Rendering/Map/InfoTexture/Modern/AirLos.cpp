@@ -69,10 +69,10 @@ CAirLosTexture::CAirLosTexture()
 			.magFilter = GL_NEAREST
 		};
 
-		uploadTex = GL::Texture2D(texSize, GL_R16, tcp, false);
+		uploadRing.Init(texSize, GL_R16, tcp, "InfoTexAirLosUpload");
 	}
 
-	if (!fbo.IsValid() || !shader->IsValid() || !uploadTex.IsValid()) {
+	if (!fbo.IsValid() || !shader->IsValid() || !uploadRing.IsValid()) {
 		throw opengl_error("");
 	}
 }
@@ -102,16 +102,16 @@ void CAirLosTexture::Update()
 
 	const auto& myAirLos = losHandler->airLos.losMaps[gu->myAllyTeam].GetLosMap();
 	{
-		auto binding = uploadTex.ScopedBind();
-		uploadTex.UploadImage(myAirLos.data());
-	}
+		auto binding = uploadRing.ScopedUpload(myAirLos.data(), myAirLos.size(), 0);
 
-	// do post-processing on the gpu (los-checking & scaling)
-	using namespace GL::State;
-	auto state = GL::SubState(
-		Blending(GL_FALSE)
-	);
-	RunFullScreenPass();
+		// do post-processing on the gpu (los-checking & scaling)
+		using namespace GL::State;
+		auto state = GL::SubState(
+			Blending(GL_FALSE)
+		);
+		RunFullScreenPass();
+	}
+	uploadRing.Advance();
 
 	// generate mipmaps
 	auto binding = texture.ScopedBind();

@@ -68,10 +68,10 @@ CLosTexture::CLosTexture()
 			.magFilter = GL_NEAREST
 		};
 
-		uploadTex = GL::Texture2D(texSize, GL_R16, tcp, false);
+		uploadRing.Init(texSize, GL_R16, tcp, "InfoTexLosUpload");
 	}
 
-	if (!fbo.IsValid() || !shader->IsValid() || !uploadTex.IsValid()) {
+	if (!fbo.IsValid() || !shader->IsValid() || !uploadRing.IsValid()) {
 		throw opengl_error("");
 	}
 }
@@ -105,8 +105,7 @@ void CLosTexture::Update()
 	const auto& myLos = losHandler->los.losMaps[gu->myAllyTeam].GetLosMap();
 	assert(myLos.size() == texSize.x * texSize.y);
 
-	auto binding = uploadTex.ScopedBind();
-	uploadTex.UploadImage(myLos.data());
+	auto binding = uploadRing.ScopedUpload(myLos.data(), myLos.size(), 0);
 
 	// do post-processing on the gpu (los-checking & scaling)
 	{
@@ -116,6 +115,7 @@ void CLosTexture::Update()
 		);
 		RunFullScreenPass();
 	}
+	uploadRing.Advance();
 
 	// generate mipmaps
 	texture.ScopedBind(binding);

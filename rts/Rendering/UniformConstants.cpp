@@ -129,7 +129,18 @@ void UniformConstants::Init()
 		IStreamBufferConcept::StreamBufferCreationParams p;
 		p.target = GL_UNIFORM_BUFFER;
 		p.numElems = 1;
-		p.type = IStreamBufferConcept::Types::SB_BUFFERSUBDATA;
+#ifdef __APPLE__
+		const bool usePersistent = globalRendering->supportPersistentMapping &&
+			(getenv("SPRING_MAC_STREAM_BUFFERS") == nullptr || atoi(getenv("SPRING_MAC_STREAM_BUFFERS")) != 0);
+		if (usePersistent) {
+			p.type = IStreamBufferConcept::Types::SB_PERSISTENTMAP;
+			p.coherent = true;
+			p.numBuffers = 6;
+		} else
+#endif
+		{
+			p.type = IStreamBufferConcept::Types::SB_BUFFERSUBDATA;
+		}
 
 		p.name = "UniformMatricesBuffer";
 		umbSBT = IStreamBuffer<UniformMatricesBuffer>::CreateInstance(p);
@@ -334,4 +345,13 @@ void UniformConstants::Bind()
 
 	umbSBT->BindBufferRange(UBO_MATRIX_IDX);
 	upbSBT->BindBufferRange(UBO_PARAMS_IDX);
+}
+
+void UniformConstants::SwapBuffers()
+{
+	if (!Supported() || !initialized)
+		return;
+
+	umbSBT->SwapBuffer();
+	upbSBT->SwapBuffer();
 }

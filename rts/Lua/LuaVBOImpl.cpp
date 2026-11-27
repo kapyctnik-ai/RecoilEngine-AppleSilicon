@@ -1108,6 +1108,15 @@ size_t LuaVBOImpl::UploadImpl(const std::vector<TIn>& dataVec, uint32_t elemOffs
 
 	const auto uploadToGPU = [this, buffDataWithOffset, bufferOffsetInBytes, mappedBufferSizeInBytes](int bytesWritten) -> int {
 		vbo->Bind();
+#ifdef __APPLE__
+		if (vboOwner && bufferOffsetInBytes == 0 && bytesWritten > 0 &&
+		    static_cast<uint32_t>(bytesWritten) == bufferSizeInBytes &&
+		    vbo->GetAlignedSize(bytesWritten) == static_cast<size_t>(bytesWritten)) {
+			vbo->New(bytesWritten, freqUpdated ? GL_STREAM_DRAW : GL_STATIC_DRAW, buffDataWithOffset);
+			vbo->Unbind();
+			return bytesWritten;
+		}
+#endif
 #if 1
 		vbo->SetBufferSubData(bufferOffsetInBytes, bytesWritten, buffDataWithOffset);
 #else

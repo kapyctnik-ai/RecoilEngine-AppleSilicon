@@ -82,11 +82,11 @@ CRadarTexture::CRadarTexture()
 			.magFilter = GL_NEAREST
 		};
 
-		uploadTexRadar  = GL::Texture2D(texSize, GL_R16, tcp, false);
-		uploadTexJammer = GL::Texture2D(texSize, GL_R16, tcp, false);
+		uploadRingRadar .Init(texSize, GL_R16, tcp, "InfoTexRadarUpload");
+		uploadRingJammer.Init(texSize, GL_R16, tcp, "InfoTexJammerUpload");
 	}
 
-	if (!fbo.IsValid() || !shader->IsValid() || !uploadTexRadar.IsValid() || !uploadTexJammer.IsValid()) {
+	if (!fbo.IsValid() || !shader->IsValid() || !uploadRingRadar.IsValid() || !uploadRingJammer.IsValid()) {
 		throw opengl_error("");
 	}
 }
@@ -119,11 +119,8 @@ void CRadarTexture::Update()
 	const auto& myRadar  = losHandler->radar.losMaps[gu->myAllyTeam].GetLosMap();
 	const auto& myJammer = losHandler->jammer.losMaps[jammerAllyTeam].GetLosMap();
 
-	auto binding1 = uploadTexRadar.ScopedBind(1);
-	uploadTexRadar.UploadImage(myRadar.data());
-
-	auto binding0 = uploadTexJammer.ScopedBind(0);
-	uploadTexJammer.UploadImage(myJammer.data());
+	auto binding1 = uploadRingRadar .ScopedUpload(myRadar.data() , myRadar.size() , 1);
+	auto binding0 = uploadRingJammer.ScopedUpload(myJammer.data(), myJammer.size(), 0);
 
 	// do post-processing on the gpu (los-checking & scaling)
 	using namespace GL::State;
@@ -138,6 +135,8 @@ void CRadarTexture::Update()
 	glBindTexture(GL_TEXTURE_2D, 0);
 	binding1 = {};
 	binding0 = {};
+	uploadRingRadar.Advance();
+	uploadRingJammer.Advance();
 
 	// generate mipmaps
 	glActiveTexture(GL_TEXTURE0);
